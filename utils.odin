@@ -80,6 +80,7 @@ load_model :: proc(path: cstring, world_id: box3d.WorldId) -> (models: [dynamic]
 		normal_mat3 := linalg.matrix3_from_matrix4(world_mat)
 
 		for &prim in node.mesh.primitives {
+			if prim.type != .triangles do continue
 			var_pos_acc: ^cgltf.accessor
 			var_norm_acc: ^cgltf.accessor
 			var_uv_acc: ^cgltf.accessor
@@ -183,6 +184,8 @@ load_model :: proc(path: cstring, world_id: box3d.WorldId) -> (models: [dynamic]
 				var_indices = make([]u32, v_count, context.temp_allocator)
 				for i in 0..<v_count do var_indices[i] = u32(i)
 			}
+
+			if len(var_indices) < 3 do continue
 
 			base_vertex_idx := i32(len(col_vertices))
 			for v in verts {

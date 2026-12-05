@@ -32,7 +32,7 @@ vk_create_platform_surface :: proc(instance: vk.Instance) -> (vk.SurfaceKHR, boo
 }
 
 init :: proc(title: string, size := [2]int{1280, 720}) {
-	windows.SetProcessDPIAware()
+	// windows.SetProcessDPIAware()
 	hinstance := cast(windows.HINSTANCE)windows.GetModuleHandleW(nil)
 	wndclass := windows.WNDCLASSW{
 		lpfnWndProc   = window_proc,
@@ -91,6 +91,7 @@ update :: proc() -> bool {
 	window.mouse_delta = window.mouse_pos - prev_mouse
 
 	@(static) prev_mouse_locked: bool
+	just_locked := false
 	if window.mouse_locked != prev_mouse_locked {
 		if window.mouse_locked {
 			rect: windows.RECT
@@ -105,6 +106,7 @@ update :: proc() -> bool {
 			center_screen := windows.POINT{i32(window.size.x / 2), i32(window.size.y / 2)}
 			windows.ClientToScreen(hwnd, &center_screen)
 			windows.SetCursorPos(center_screen.x, center_screen.y)
+			just_locked = true
 		} else {
 			windows.ClipCursor(nil)
 			for windows.ShowCursor(true) < 0 {}
@@ -113,14 +115,18 @@ update :: proc() -> bool {
 	}
 
 	if window.mouse_locked {
-		cur_pos: windows.POINT
-		windows.GetCursorPos(&cur_pos)
+		if just_locked || windows.GetForegroundWindow() != hwnd {
+			window.mouse_delta = {0, 0}
+		} else {
+			cur_pos: windows.POINT
+			windows.GetCursorPos(&cur_pos)
 
-		center_screen := windows.POINT{i32(window.size.x / 2), i32(window.size.y / 2)}
-		windows.ClientToScreen(hwnd, &center_screen)
+			center_screen := windows.POINT{i32(window.size.x / 2), i32(window.size.y / 2)}
+			windows.ClientToScreen(hwnd, &center_screen)
 
-		window.mouse_delta = {f32(cur_pos.x - center_screen.x), f32(cur_pos.y - center_screen.y)}
-		windows.SetCursorPos(center_screen.x, center_screen.y)
+			window.mouse_delta = {f32(cur_pos.x - center_screen.x), f32(cur_pos.y - center_screen.y)}
+			windows.SetCursorPos(center_screen.x, center_screen.y)
+		}
 	}
 
 	if !window.should_close && window.size.x > 0 && window.size.y > 0 {
@@ -184,13 +190,7 @@ window_proc :: proc "system" (hwnd: windows.HWND, msg: windows.UINT, wparam: win
 	case windows.WM_MOUSEHWHEEL:
 		window.mouse_scroll.x += cast(f32)windows.GET_WHEEL_DELTA_WPARAM(wparam) / windows.WHEEL_DELTA
 
-	case windows.WM_SYSKEYDOWN:
-		if wparam == windows.VK_F4 {
-			window.should_close = true
-			break
-		}
-		fallthrough
-	case windows.WM_SYSKEYUP, windows.WM_KEYUP, windows.WM_KEYDOWN:
+	case windows.WM_SYSKEYDOWN, windows.WM_SYSKEYUP, windows.WM_KEYUP, windows.WM_KEYDOWN:
 		is_down := (lparam & (1 << 31)) == 0
 		button_update(cast(Key)wparam, is_down)
 	}

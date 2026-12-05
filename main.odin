@@ -38,7 +38,7 @@ main :: proc() {
 
 	gfx.upload_begin()
 	box_mesh := create_box_mesh()
-	box_tex := gfx.texture_create_from_file("assets/textures/box.png") or_else panic("Failed to load skybox")
+	box_tex := gfx.texture_create_from_file("assets/textures/box.png") or_else panic("Failed to load box texture")
 	models := load_model("assets/models/nuke.glb", world) or_else panic("Failed to load model")
 	sky_tex := gfx.texture_create_from_file("assets/textures/sky.jpg") or_else panic("Failed to load skybox")
 	gfx.skybox_set(sky_tex)

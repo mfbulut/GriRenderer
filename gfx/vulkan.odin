@@ -32,6 +32,7 @@ Gpu_Instance :: struct #packed {
 	model_mat: Mat4,
 	texture:   u32,
 	type:      u32,
+	_pad:      [2]u32,
 }
 
 GPU_Mesh :: struct {
@@ -68,6 +69,7 @@ vks: struct {
 
 	surface:          vk.SurfaceKHR,
 	swapchain:        vk.SwapchainKHR,
+	swapchain_extent: vk.Extent2D,
 	swapchain_images: []vk.Image,
 	swapchain_views:  []vk.ImageView,
 	render_done:      []vk.Semaphore,
@@ -451,18 +453,54 @@ texture_create_from_pixels :: proc(width, height: u32, pixels: []u8, generate_mi
 	return tex
 }
 
+texture_create_from_image :: proc(img: ^image.Image, generate_mips := true) -> (tex: GPU_Texture, ok: bool) {
+	if img == nil || img.width <= 0 || img.height <= 0 do return {}, false
+	pixel_count := img.width * img.height
+	rgba_pixels: []u8
+
+	if img.channels == 4 && img.depth == 8 && len(img.pixels) >= pixel_count * 4 {
+		rgba_pixels = img.pixels[:pixel_count * 4]
+	} else if img.depth == 8 {
+		buf := make([]u8, pixel_count * 4, context.temp_allocator)
+		src := img.pixels[:]
+		switch img.channels {
+		case 1:
+			for i in 0..<pixel_count {
+				v := src[i]
+				buf[i*4+0], buf[i*4+1], buf[i*4+2], buf[i*4+3] = v, v, v, 255
+			}
+		case 2:
+			for i in 0..<pixel_count {
+				v, a := src[i*2+0], src[i*2+1]
+				buf[i*4+0], buf[i*4+1], buf[i*4+2], buf[i*4+3] = v, v, v, a
+			}
+		case 3:
+			for i in 0..<pixel_count {
+				buf[i*4+0], buf[i*4+1], buf[i*4+2], buf[i*4+3] = src[i*3+0], src[i*3+1], src[i*3+2], 255
+			}
+		case:
+			return {}, false
+		}
+		rgba_pixels = buf
+	} else {
+		return {}, false
+	}
+
+	return texture_create_from_pixels(u32(img.width), u32(img.height), rgba_pixels, generate_mips), true
+}
+
 texture_create_from_memory :: proc(data: []byte, generate_mips := true) -> (tex: GPU_Texture, ok: bool) {
 	img, err := image.load_from_bytes(data, {.alpha_add_if_missing}, context.temp_allocator)
 	if err != nil || img == nil do return {}, false
 	defer image.destroy(img, context.temp_allocator)
-	return texture_create_from_pixels(u32(img.width), u32(img.height), img.pixels.buf[:], generate_mips), true
+	return texture_create_from_image(img, generate_mips)
 }
 
 texture_create_from_file :: proc(path: string, generate_mips := true) -> (tex: GPU_Texture, ok: bool) {
 	img, err := image.load_from_file(path, {.alpha_add_if_missing}, context.temp_allocator)
 	if err != nil || img == nil do return {}, false
 	defer image.destroy(img, context.temp_allocator)
-	return texture_create_from_pixels(u32(img.width), u32(img.height), img.pixels.buf[:], generate_mips), true
+	return texture_create_from_image(img, generate_mips)
 }
 
 mesh_create :: proc(verts: []Vertex, indices: []u32) -> (mesh: GPU_Mesh) {
@@ -507,7 +545,7 @@ mesh_create :: proc(verts: []Vertex, indices: []u32) -> (mesh: GPU_Mesh) {
 			srcStageMask        = {.TRANSFER},
 			srcAccessMask       = {.TRANSFER_WRITE},
 			dstStageMask        = {.ACCELERATION_STRUCTURE_BUILD_KHR, .VERTEX_ATTRIBUTE_INPUT},
-			dstAccessMask       = {.ACCELERATION_STRUCTURE_READ_KHR, .VERTEX_ATTRIBUTE_READ},
+			dstAccessMask       = {.SHADER_READ, .VERTEX_ATTRIBUTE_READ},
 			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 			buffer              = vks.vertex_buffer.handle,
@@ -519,7 +557,7 @@ mesh_create :: proc(verts: []Vertex, indices: []u32) -> (mesh: GPU_Mesh) {
 			srcStageMask        = {.TRANSFER},
 			srcAccessMask       = {.TRANSFER_WRITE},
 			dstStageMask        = {.ACCELERATION_STRUCTURE_BUILD_KHR, .INDEX_INPUT},
-			dstAccessMask       = {.ACCELERATION_STRUCTURE_READ_KHR, .INDEX_READ},
+			dstAccessMask       = {.SHADER_READ, .INDEX_READ},
 			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 			buffer              = vks.index_buffer.handle,
@@ -574,6 +612,7 @@ mesh_create :: proc(verts: []Vertex, indices: []u32) -> (mesh: GPU_Mesh) {
 	vk.CreateAccelerationStructureKHR(vks.device, &as_create_info, nil, &blas)
 
 	build_info.dstAccelerationStructure = blas
+	assert(size_info.buildScratchSize <= BLAS_SIZE, "BLAS scratch buffer overflow: BLAS_SIZE exceeded")
 	build_info.scratchData = { deviceAddress = vks.blas_scratch_buffer.address }
 
 	range_info := vk.AccelerationStructureBuildRangeInfoKHR{
@@ -779,7 +818,7 @@ pipeline_init :: proc() {
 		sType                = .PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
 		rasterizationSamples = {._4},
 	}
-	dynamic_states := [2]vk.DynamicState{ .VIEWPORT, .SCISSOR }
+	dynamic_states := [4]vk.DynamicState{ .VIEWPORT, .SCISSOR, .DEPTH_TEST_ENABLE, .DEPTH_WRITE_ENABLE }
 	dynamic_state := vk.PipelineDynamicStateCreateInfo{
 		sType             = .PIPELINE_DYNAMIC_STATE_CREATE_INFO,
 		dynamicStateCount = u32(len(dynamic_states)),
@@ -847,6 +886,7 @@ vk_swapchain_create :: proc() {
 		width  = clamp(u32(window.size.x), caps.minImageExtent.width, caps.maxImageExtent.width),
 		height = clamp(u32(window.size.y), caps.minImageExtent.height, caps.maxImageExtent.height),
 	}
+	vks.swapchain_extent = extent
 
 	image_count := caps.minImageCount + 1
 	if caps.maxImageCount > 0 && image_count > caps.maxImageCount {
@@ -1020,8 +1060,9 @@ vk_init :: proc() {
 		sType    = .PHYSICAL_DEVICE_FEATURES_2,
 		pNext    = &features12,
 		features = {
-			samplerAnisotropy = true,
-			multiDrawIndirect = true,
+			samplerAnisotropy         = true,
+			multiDrawIndirect         = true,
+			drawIndirectFirstInstance = true,
 		},
 	}
 
@@ -1151,6 +1192,11 @@ vk_init :: proc() {
 }
 
 vk_render :: proc() {
+	defer {
+		clear(&vks.gpu_instances)
+		clear(&vks.indirect_cmds)
+		clear(&vks.blas_addresses)
+	}
 	vk.WaitForFences(vks.device, 1, &vks.in_flight, true, max(u64))
 
 	image_idx: u32
@@ -1164,28 +1210,24 @@ vk_render :: proc() {
 
 	vk.ResetFences(vks.device, 1, &vks.in_flight)
 
-	aspect := f32(window.size.x) / f32(max(window.size.y, 1))
-	proj := linalg.matrix4_perspective_f32(math.to_radians_f32(camera.fov), aspect, camera.near, camera.far)
+	tan_half_fovy := math.tan(0.5 * math.to_radians_f32(camera.fov))
+	aspect := f32(vks.swapchain_extent.width) / f32(max(vks.swapchain_extent.height, 1))
+	proj := Mat4{
+		1.0 / (aspect * tan_half_fovy), 0, 0, 0,
+		0, 1.0 / tan_half_fovy, 0, 0,
+		0, 0, -camera.far / (camera.far - camera.near), -(camera.far * camera.near) / (camera.far - camera.near),
+		0, 0, -1, 0,
+	}
 	view := linalg.matrix4_look_at_f32(camera.pos, camera.target, camera.up)
 
-	if vks.sky_texture.view != 0 {
-		view_rot := linalg.matrix4_look_at_f32({0, 0, 0}, camera.target - camera.pos, camera.up)
-		inv_view_proj := linalg.matrix4_inverse(proj * view_rot)
-
-		sky_id := u32(len(vks.gpu_instances))
-		append(&vks.gpu_instances, Gpu_Instance{
-			model_mat = inv_view_proj,
-			texture   = vks.sky_texture.index,
-			type      = 1,
-		})
-		append(&vks.indirect_cmds, vk.DrawIndexedIndirectCommand{
-			indexCount    = vks.sky_mesh.index_count,
-			instanceCount = 1,
-			firstIndex    = vks.sky_mesh.index_offset,
-			vertexOffset  = vks.sky_mesh.vertex_offset,
-			firstInstance = sky_id,
-		})
-	}
+	view_rot := linalg.matrix4_look_at_f32({0, 0, 0}, camera.target - camera.pos, camera.up)
+	inv_view_proj := linalg.matrix4_inverse(proj * view_rot)
+	sky_id := u32(len(vks.gpu_instances))
+	append(&vks.gpu_instances, Gpu_Instance{
+		model_mat = inv_view_proj,
+		texture   = vks.sky_texture.index,
+		type      = 1,
+	})
 
 	mem.copy(vks.instance_buffer.mapped, raw_data(vks.gpu_instances[:]), len(vks.gpu_instances) * size_of(Gpu_Instance))
 	mem.copy(vks.indirect_buffer.mapped, raw_data(vks.indirect_cmds[:]), len(vks.indirect_cmds) * size_of(vk.DrawIndexedIndirectCommand))
@@ -1212,7 +1254,7 @@ vk_render :: proc() {
 				},
 				instanceCustomIndex            = u32(i),
 				mask                           = 0xFF,
-				flags                          = .TRIANGLE_FACING_CULL_DISABLE,
+				flags                          = vk.GeometryInstanceFlagKHR(transmute(u32)vk.GeometryInstanceFlagsKHR{.TRIANGLE_FACING_CULL_DISABLE}),
 				accelerationStructureReference = u64(vks.blas_addresses[i]),
 			}
 		}
@@ -1278,7 +1320,7 @@ vk_render :: proc() {
 		{.DEPTH}, 1, 0,
 	)
 
-	extent := vk.Extent2D{ u32(window.size.x), u32(window.size.y) }
+	extent := vks.swapchain_extent
 	viewport := vk.Viewport{
 		x        = 0.0,
 		y        = f32(extent.height),
@@ -1333,6 +1375,12 @@ vk_render :: proc() {
 	vk.CmdBindIndexBuffer(vks.cmd_buf, vks.index_buffer.handle, 0, .UINT32)
 	vk.CmdPushConstants(vks.cmd_buf, vks.pipeline_layout, {.VERTEX}, 0, size_of(pc), &pc)
 
+	vk.CmdSetDepthTestEnable(vks.cmd_buf, false)
+	vk.CmdSetDepthWriteEnable(vks.cmd_buf, false)
+	vk.CmdDrawIndexed(vks.cmd_buf, vks.sky_mesh.index_count, 1, vks.sky_mesh.index_offset, vks.sky_mesh.vertex_offset, sky_id)
+
+	vk.CmdSetDepthTestEnable(vks.cmd_buf, true)
+	vk.CmdSetDepthWriteEnable(vks.cmd_buf, true)
 	vk.CmdDrawIndexedIndirect(
 		vks.cmd_buf,
 		vks.indirect_buffer.handle,
@@ -1346,7 +1394,7 @@ vk_render :: proc() {
 	image_barrier(
 		vks.cmd_buf, vks.swapchain_images[image_idx],
 		.COLOR_ATTACHMENT_OPTIMAL, .PRESENT_SRC_KHR,
-		{.COLOR_ATTACHMENT_OUTPUT}, {.BOTTOM_OF_PIPE},
+		{.COLOR_ATTACHMENT_OUTPUT}, {.COLOR_ATTACHMENT_OUTPUT},
 		{.COLOR_ATTACHMENT_WRITE}, {},
 		{.COLOR}, 1, 0,
 	)
@@ -1390,8 +1438,4 @@ vk_render :: proc() {
 	if pres_res == .ERROR_OUT_OF_DATE_KHR || pres_res == .SUBOPTIMAL_KHR || res == .SUBOPTIMAL_KHR {
 		vk_swapchain_create()
 	}
-
-	clear(&vks.gpu_instances)
-	clear(&vks.indirect_cmds)
-	clear(&vks.blas_addresses)
 }
